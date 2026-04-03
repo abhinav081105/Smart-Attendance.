@@ -1,4 +1,5 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const router = express.Router();
 const User = require('../models/User');
 const Section = require('../models/Section');
@@ -88,6 +89,23 @@ router.post('/register', async (req, res) => {
     // Faculty Approval Logic
     const isApproved = (type === 'faculty') ? false : true;
 
+    // SECURITY: Ensure Face Uniqueness during initial registration
+    if (faceDescriptor && faceDescriptor.length === 128) {
+      const [allUsers, allStudents] = await Promise.all([
+        User.find({ faceDescriptor: { $exists: true, $ne: [] } }),
+        Student.find({ faceDescriptor: { $exists: true, $ne: [] } })
+      ]);
+
+      for (let u of [...allUsers, ...allStudents]) {
+        if (u.faceDescriptor && u.faceDescriptor.length === 128) {
+          const dist = calculateEuclideanDistance(faceDescriptor, u.faceDescriptor);
+          if (dist < 0.5) { // Match found (duplicates found)
+            return res.status(409).json({ message: 'Security Alert: This face is already enrolled by another user profile.' });
+          }
+        }
+      }
+    }
+
     const user = new User({ 
       type, reg, facultyId, adminId, name, mail, phone, pass, 
       section: req.body.section, faceDescriptor, 
@@ -165,11 +183,22 @@ router.post('/login', async (req, res) => {
     if (!user) return res.status(400).json({ message: 'No such user found!' });
     if (user.pass !== pass) return res.status(400).json({ message: 'Incorrect password!' });
     
-    // Check Approval Status
-    if (user.isApproved === false) {
-      return res.status(403).json({ message: 'Your account is pending administrator approval.' });
-    }
+    // Check device/ip lock - Only block if trying to login from a DIFFERENT device
+    const currentIP = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
     
+    // Admin can always bypass lock for themselves
+    if (type !== 'admin') {
+      if (!user.registeredIP) {
+        // First login - capture IP and lock it
+        user.registeredIP = currentIP;
+        await user.save();
+      } else if (user.registeredIP !== currentIP) {
+        return res.status(403).json({ 
+          message: `Security Lock: This account is restricted to your registered device only. Please contact Administrator for Device Reset.` 
+        });
+      }
+    }
+
     // Add virtual type for frontend consistency
     const userData = user.toObject();
     userData.type = type;
@@ -177,10 +206,10 @@ router.post('/login', async (req, res) => {
         userData.section = user.sectionId ? user.sectionId._id.toString() : null;
     }
 
-    res.json({ message: 'Login successful!', user: userData });
+    res.json({ message: 'Login successful!', user: userData, clientIP: currentIP });
   } catch (err) {
     console.error('Login error:', err);
-    res.status(500).json({ message: 'Login failed' });
+    res.status(500).json({ message: 'Login failed: ' + err.message });
   }
 });
 
@@ -233,8 +262,8 @@ router.post('/enroll-face', async (req, res) => {
     for (let u of [...allUsers, ...allStudents]) {
       if (u._id.toString() !== userId && u.faceDescriptor && u.faceDescriptor.length === 128) {
         const dist = calculateEuclideanDistance(descriptor, u.faceDescriptor);
-        if (dist < 0.3) { // Stricter threshold for uniqueness check
-          return res.status(409).json({ message: 'Security Alert: This face is already enrolled by another user.' });
+        if (dist < 0.5) { // Any match under 0.6 is technically a match; 0.5 is very strict for duplicates.
+          return res.status(409).json({ message: 'Security Alert: This biometric profile is already assigned to another account.' });
         }
       }
     }
@@ -306,7 +335,7 @@ router.post('/mark-attendance-face', async (req, res) => {
     let user;
     
     if (type === 'student' || type === 'cr') {
-      user = await Student.findById(userId);
+      user = await Student.findById(userId).populate('sectionId');
     } else {
       user = await User.findById(userId);
     }
@@ -322,28 +351,36 @@ router.post('/mark-attendance-face', async (req, res) => {
     }
 
     // Face verified, now mark attendance
-    const today = new Date().toISOString().split('T')[0];
-    const sId = (type === 'student' || type === 'cr') ? user.sectionId : user.section; 
+    const now = currentTime ? new Date(currentTime) : new Date();
+    const today = now.toISOString().split('T')[0];
     
-    if (!sId) {
-      return res.status(400).json({ message: 'User not assigned to any section.' });
+    // Support both populated and unpopulated section IDs with a safety check
+    let sId = null;
+    if (type === 'student' || type === 'cr') {
+        sId = user.sectionId ? (user.sectionId._id || user.sectionId) : null;
+    } else {
+        sId = user.section;
+    }
+
+    const regNum = user.reg || user.registerNumber || user.facultyId || user.adminId;
+
+    if (!sId || !regNum) {
+      return res.status(400).json({ message: 'Authorization error: Profile incomplete (Missing ID/Section).' });
     }
 
     const sectionDoc = await Section.findById(sId);
-    if (!sectionDoc) return res.status(404).json({ message: 'Section not found' });
+    if (!sectionDoc) return res.status(404).json({ message: 'Assigned section was not found.' });
 
-    // --- GEOTAGGING CHECK (Square / Rectangle Mode) ---
+    // --- GEOTAGGING CHECK ---
     if (sectionDoc.location && sectionDoc.location.lat && sectionDoc.location.lng) {
       if (!latitude || !longitude) {
-        return res.status(403).json({ message: 'Location access required to mark attendance.' });
+        return res.status(403).json({ message: 'Secure boundary check requires location access.' });
       }
 
       const centerLat = sectionDoc.location.lat;
       const centerLng = sectionDoc.location.lng;
-      // Use saved radius or default to 200m. Adding a 15m "buffer" for GPS inaccuracy.
       const radiusMeters = (sectionDoc.location.radius || 200) + 15; 
 
-      // Approximate degree offsets
       const latOffset = radiusMeters / 111111;
       const lngOffset = radiusMeters / (111111 * Math.cos(centerLat * Math.PI / 180));
 
@@ -354,41 +391,35 @@ router.post('/mark-attendance-face', async (req, res) => {
         longitude >= (centerLng - lngOffset)
       );
 
-      console.log(`[GEO] User: ${latitude}, ${longitude} | Center: ${centerLat}, ${centerLng} | Radius: ${radiusMeters}m | Inside: ${isInside}`);
-
       if (!isInside) {
-          return res.status(403).json({ message: `Outside secure boundary. Your Lat: ${latitude.toFixed(5)}, Lng: ${longitude.toFixed(5)}. Target Center: ${centerLat.toFixed(5)}, ${centerLng.toFixed(5)}` });
+          return res.status(403).json({ message: `Access Denied: Outside secure boundary.` });
       }
     }
 
+    // Time Window Check (Enforced in IST to prevent UTC drift)
     if (sectionDoc.timeWindow && sectionDoc.timeWindow.start && sectionDoc.timeWindow.end) {
       const { start, end } = sectionDoc.timeWindow;
-      const now = currentTime ? new Date(currentTime) : new Date();
-      const currentStr = now.toTimeString().substring(0, 5); // "HH:MM"
+      const currentStr = now.toLocaleTimeString('en-GB', { hour12: false, timeZone: 'Asia/Kolkata' }).substring(0, 5); // 24h format
       
-      let isWithinWindow = false;
-      if (start <= end) {
-        // Standard window (e.g., 09:00 to 17:00)
-        isWithinWindow = (currentStr >= start && currentStr <= end);
-      } else {
-        // Wrap-around window (e.g., 22:00 to 02:00 or 09:00 to 00:00)
-        isWithinWindow = (currentStr >= start || currentStr <= end);
-      }
+      let isWithinWindow = (start <= end) 
+        ? (currentStr >= start && currentStr <= end)
+        : (currentStr >= start || currentStr <= end);
 
       if (!isWithinWindow) {
-        return res.status(403).json({ message: `Attendance window is ${start} to ${end}.` });
+        return res.status(403).json({ message: `Access Denied: Current session window is ${start} to ${end}.` });
       }
     }
 
-
     const sectionName = `Year ${sectionDoc.year} - ${sectionDoc.branchCode} - Sec ${sectionDoc.name}`;
-
-    // Check if attendance record for this section and date exists (and subject if provided)
     const query = { date: today, sectionId: sId };
-    if (subjectId) query.subjectId = subjectId;
+    if (subjectId) {
+      if (!mongoose.Types.ObjectId.isValid(subjectId)) {
+        return res.status(400).json({ message: 'Invalid Subject Selection Error.' });
+      }
+      query.subjectId = subjectId;
+    }
     
     let attendance = await Attendance.findOne(query);
-    
     if (!attendance) {
       attendance = new Attendance({
         date: today,
@@ -400,22 +431,21 @@ router.post('/mark-attendance-face', async (req, res) => {
       });
     }
 
-    // Check if student already marked
-    const recordIndex = attendance.records.findIndex(r => r.registerNumber === user.reg);
+    const recordIndex = attendance.records.findIndex(r => r.registerNumber === regNum);
     if (recordIndex > -1) {
       attendance.records[recordIndex].status = 'present';
       attendance.records[recordIndex].lat = latitude;
       attendance.records[recordIndex].lng = longitude;
     } else {
-      attendance.records.push({ registerNumber: user.reg, status: 'present', lat: latitude, lng: longitude });
+      attendance.records.push({ registerNumber: regNum, status: 'present', lat: latitude, lng: longitude });
     }
 
     await attendance.save();
-    res.json({ message: 'Attendance marked successfully!' });
+    res.json({ message: 'Self-Attendance marked successfully!' });
 
   } catch (err) {
     console.error('Face Attendance Error:', err);
-    res.status(500).json({ message: 'Failed to mark attendance' });
+    res.status(500).json({ message: 'Failed: ' + err.message });
   }
 });
 

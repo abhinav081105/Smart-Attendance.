@@ -7,6 +7,7 @@ const User = require('../models/User');
 const Settings = require('../models/Settings');
 const Attendance = require('../models/Attendance');
 const Subject = require('../models/Subject');
+const AuditLog = require('../models/AuditLog');
 
 // Setup default branches (useful for initialization)
 router.post('/init', async (req, res) => {
@@ -259,6 +260,24 @@ router.put('/users/:id/reset-face', async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+router.put('/reset-device-lock/:type/:id', async (req, res) => {
+    try {
+        const { type, id } = req.params;
+        let model = (type === 'student') ? Student : User;
+        await model.findByIdAndUpdate(id, { registeredIP: null, lockedDeviceId: null });
+        
+        // Audit log
+        await AuditLog.create({
+            performedBy: 'Admin',
+            action: 'Device-IP Unlock',
+            targetId: id,
+            details: `Admin reset device/IP lock for account role [${type}]. Next login will capture new IP.`
+        });
+
+        res.json({ message: 'Device IP lock has been cleared.' });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // --- SETTINGS ---
 router.get('/settings/registration', async (req, res) => {
   try {
@@ -283,7 +302,18 @@ router.put('/settings/registration', async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-const AuditLog = require('../models/AuditLog');
+router.put('/settings/:key', async (req, res) => {
+    try {
+        const { key } = req.params;
+        const { value } = req.body;
+        const setting = await Settings.findOneAndUpdate(
+            { key },
+            { value },
+            { upsert: true, new: true }
+        );
+        res.json(setting);
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
 
 router.get('/audit-logs', async (req, res) => {
     try {

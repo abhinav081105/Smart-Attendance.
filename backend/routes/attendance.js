@@ -4,6 +4,9 @@ const Attendance = require('../models/Attendance');
 const Subject = require('../models/Subject');
 const Student = require('../models/Student');
 const Section = require('../models/Section');
+const AuditLog = require('../models/AuditLog');
+const PushSubscription = require('../models/PushSubscription');
+const webpush = require('web-push');
 
 // Session Management
 router.post('/start-session', async (req, res) => {
@@ -52,7 +55,8 @@ router.get('/active-sessions/:sectionId', async (req, res) => {
         const { sectionId } = req.params;
         const activeSessions = await Attendance.find({
             sectionId,
-            finalized: false
+            finalized: false,
+            subjectId: { $ne: null }
         }).populate('subjectId');
         res.json(activeSessions);
     } catch (err) { res.status(500).json({ error: err.message }); }
@@ -139,7 +143,6 @@ router.put(['/finalize', '/push-to-admin'], async (req, res) => {
 });
 
 // Delete attendance record
-const AuditLog = require('../models/AuditLog');
 
 // Update specific student attendance status (admin)
 router.put('/update-status', async (req, res) => {
@@ -284,19 +287,45 @@ router.get('/report/:sectionId', async (req, res) => {
 });
 
 // NEW: Faculty Daily Face Attendance
-const FacultyAttendance = require('../models/AuditLog'); // We'll log it as an audit event or separate model. For now, AuditLog is good.
 
 router.post('/faculty-daily', async (req, res) => {
     try {
-        const { facultyId, name, type } = req.body;
+        const { facultyId, name, type, lat, lng } = req.body;
         const today = new Date().toISOString().split('T')[0];
 
-        // Log the daily attendance as a specific action
+        // --- GEOFENCING CHECK ---
+        const Settings = require('../models/Settings');
+        const campus = await Settings.findOne({ key: 'campus-boundary' });
+        
+        if (campus && campus.value && campus.value.lat) {
+            if (!lat || !lng) {
+                return res.status(403).json({ error: 'Location access is required for verification.' });
+            }
+
+            const { lat: centerLat, lng: centerLng, radius: radiusMeters } = campus.value;
+            const expandedRadius = (radiusMeters || 500) + 20; // 20m buffer
+
+            const latOffset = expandedRadius / 111111;
+            const lngOffset = expandedRadius / (111111 * Math.cos(centerLat * Math.PI / 180));
+
+            const isInside = (
+                lat <= (centerLat + latOffset) &&
+                lat >= (centerLat - latOffset) &&
+                lng <= (centerLng + lngOffset) &&
+                lng >= (centerLng - lngOffset)
+            );
+
+            if (!isInside) {
+                return res.status(403).json({ error: 'Attendance Denied: Outside Institution Perimeter.' });
+            }
+        }
+
+        // Log the daily attendance
         await AuditLog.create({
             performedBy: name,
             action: 'Faculty Daily Attendance',
             targetId: facultyId,
-            details: `Faculty ${name} (${facultyId}) marked daily attendance via Face ID on ${today}`
+            details: `Faculty ${name} (${facultyId}) marked daily attendance via Face ID at [${lat||'?'}, ${lng||'?'}] on ${today}`
         });
 
         res.json({ message: 'Daily attendance marked successfully!' });
@@ -304,8 +333,6 @@ router.post('/faculty-daily', async (req, res) => {
 });
 
 // NEW: Admin Release Notification for Section
-const PushSubscription = require('../models/PushSubscription');
-const webpush = require('web-push');
 
 router.post('/release-section', async (req, res) => {
     try {
